@@ -94,6 +94,32 @@ O arquivo inteiro é preenchido com ruído na criação. Cada cabeçalho é
 `sal(32) | nonce(24) | campos cifrados(400) | tag(16) | ruído`, sem nenhum campo legível.
 Os parâmetros do Argon2 são fixos no formato, pois gravá-los revelaria que o arquivo é um volume.
 
+## Segurança contra computadores quânticos
+
+O CryptVault **não usa criptografia de chave pública** (RSA, curvas elípticas,
+Diffie-Hellman). Só esse tipo de criptografia é quebrado por um computador quântico
+(algoritmo de Shor), e é ele que os algoritmos "pós-quânticos" substituem.
+
+Tudo aqui é simétrico, com chaves de 256 bits. Contra criptografia simétrica, o melhor
+ataque quântico conhecido (algoritmo de Grover) apenas reduz a força pela metade, em bits:
+
+| Componente | Algoritmo | Segurança clássica | Contra computador quântico |
+|---|---|---|---|
+| Dados | AES-256 / Twofish-256 / Serpent-256 (XTS) | 256 bits | ~128 bits |
+| Cabeçalho | XChaCha20-Poly1305 (chave de 256 bits) | 256 bits | ~128 bits |
+| Senha → chave | Argon2id (512 MiB, saída de 256 bits) | depende da senha | depende da senha |
+
+128 bits continuam fora do alcance de qualquer ataque, e o NIST considera o AES-256
+adequado depois dos computadores quânticos. No Argon2id, o Grover ajuda pouco, porque
+cada tentativa exige centenas de MiB de memória. O ponto fraco continua sendo a **senha**:
+uma senha curta é fraca com ou sem computador quântico.
+
+Por isso não há algoritmos pós-quânticos (ML-KEM, ML-DSA) no projeto: eles não
+acrescentariam segurança. Isso mudaria se o CryptVault ganhasse alguma função de chave
+pública, como abrir um volume com a chave de outra pessoa ou assinar os instaladores.
+Nesse caso, o correto seria um esquema híbrido, combinando X25519 com ML-KEM-768
+(FIPS 203) e Ed25519 com ML-DSA (FIPS 204).
+
 ## Limitações conhecidas
 
 - **XTS não autentica os dados.** Quem tem acesso de escrita ao arquivo pode corromper
