@@ -50,12 +50,16 @@ jobs:
           - name: Windows x64
             os: windows-latest
             formats: nsis,wix
-            files: "dist/*.exe dist/*.msi"
+            files: |
+              dist/*.exe
+              dist/*.msi
           # 22.04 em vez de 24.04: binários ligados a uma glibc mais antiga rodam em mais distribuições.
           - name: Linux x64
             os: ubuntu-22.04
             formats: deb,appimage
-            files: "dist/*.deb dist/*.AppImage"
+            files: |
+              dist/*.deb
+              dist/*.AppImage
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -88,6 +92,18 @@ jobs:
 
       - name: cargo-packager
         run: cargo install cargo-packager --version ${{ env.PACKAGER_VERSION }} --locked
+
+      # O cargo-packager baixa o AppRun com permissão 764, e a cópia dentro do AppImage
+      # fica 744, que o appimagetool atual recusa ("some users cannot execute it").
+      # Baixado antes com 755, o cargo-packager reaproveita o arquivo.
+      - name: AppRun com permissão de execução (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$dir/AppRun-x86_64"
 
       # O cargo-packager baixa sozinho o NSIS, o WiX e o linuxdeploy.
       - name: Gera os instaladores
