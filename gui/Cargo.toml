@@ -2,6 +2,8 @@
 name = "cryptvault-gui"
 version = "0.1.0"
 edition = "2024"
+description = "Volumes criptografados no estilo TrueCrypt"
+authors = ["raphaeliachinski"]
 
 [dependencies]
 cryptvault = { path = ".." }
@@ -9,3 +11,22 @@ anyhow = "1.0.105"
 eframe = "0.38.1"
 rfd = "0.18.0"
 zeroize = "1.9.2"
+
+# Instaladores: `cargo packager -p cryptvault-gui --release`
+# (gera .dmg/.app no macOS, .exe/.msi no Windows, .deb/.AppImage no Linux)
+[package.metadata.packager]
+product-name = "CryptVault"
+identifier = "io.github.raphaeliachinski.cryptvault"
+category = "Utility"
+description = "Volumes criptografados no estilo TrueCrypt"
+homepage = "https://github.com/raphaeliachinski/cryptvault"
+before-packaging-command = "cargo build --release --workspace"
+out-dir = "../dist"
+icons = ["icons/32x32.png", "icons/128x128.png", "icons/256x256.png", "icons/512x512.png", "icons/512x512@2x.png"]
+binaries = [
+    { path = "cryptvault-gui", main = true },
+    { path = "cryptvault" },
+]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"

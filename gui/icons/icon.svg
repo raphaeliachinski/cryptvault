@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b4a8b"/>
+      <stop offset="1" stop-color="#0f1c3a"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd76a"/>
+      <stop offset="1" stop-color="#e8a317"/>
+    </linearGradient>
+  </defs>
+  <!-- fundo arredondado (grade de ícones do macOS: 824px com margem de 100px) -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <!-- arco do cadeado -->
+  <path d="M352 470 V380 a160 160 0 0 1 320 0 V470" fill="none" stroke="#dfe6f3" stroke-width="64" stroke-linecap="round"/>
+  <!-- corpo do cadeado -->
+  <rect x="282" y="450" width="460" height="360" rx="56" fill="url(#body)"/>
+  <!-- fechadura -->
+  <circle cx="512" cy="600" r="46" fill="#3a2a05"/>
+  <rect x="490" y="610" width="44" height="110" rx="20" fill="#3a2a05"/>
+</svg>
