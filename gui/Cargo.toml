@@ -22,7 +22,7 @@ description = "Volumes criptografados no estilo TrueCrypt"
 homepage = "https://github.com/raphaeliachinski/cryptvault"
 before-packaging-command = "cargo build --release --workspace"
 out-dir = "../dist"
-icons = ["icons/32x32.png", "icons/128x128.png", "icons/256x256.png", "icons/512x512.png", "icons/512x512@2x.png"]
+icons = ["icons/32x32.png", "icons/128x128.png", "icons/256x256.png", "icons/512x512.png", "icons/512x512@2x.png", "icons/icon.ico"]
 binaries = [
     { path = "cryptvault-gui", main = true },
     { path = "cryptvault" },
@@ -30,3 +30,11 @@ binaries = [
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
+
+# Windows: ícone do instalador .exe (o .msi usa o primeiro .ico da lista de ícones).
+[package.metadata.packager.nsis]
+installer-icon = "icons/icon.ico"
+
+# Linux: a GUI carrega estas bibliotecas em tempo de execução (teclado e OpenGL).
+[package.metadata.packager.deb]
+depends = ["libxkbcommon0", "libgl1"]

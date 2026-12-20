@@ -59,6 +59,8 @@ caminho é o workflow de release no GitHub Actions (ver "Release multiplataforma
      (o nome do volume montado pode variar — use o que o `hdiutil attach` imprimir);
    - **Linux:** `dpkg-deb -c dist/*.deb` deve listar os dois binários;
    - **Windows:** o instalador NSIS/MSI deve existir; teste instalando numa VM se possível.
+   - No workflow, o passo "Confere os arquivos" já checa os dois instaladores de cada
+     sistema e os binários dentro do `.deb`.
 
 5. **Informe ao usuário** o caminho completo do instalador, o tamanho, a versão e o
    aviso sobre assinatura (abaixo).
@@ -95,10 +97,28 @@ mostrem o mesmo número.
 
 ## Release multiplataforma
 
-Para gerar os três sistemas, use o workflow do GitHub Actions do projeto (se existir em
-`.github/workflows/`): ele roda numa máquina de cada sistema ao criar uma tag `v*` e
-publica os instaladores na aba Releases. Criar e enviar a tag publica uma release
-pública — confirme com o usuário antes.
+O workflow `.github/workflows/instaladores.yml` gera **Windows** (`.exe` NSIS e `.msi`)
+e **Linux** (`.deb` e `.AppImage`) no GitHub Actions. O `.dmg` continua sendo gerado à
+mão, no Mac, com os passos acima.
+
+- **Pull request** que mexe no empacotamento (`Cargo.toml`, `Cargo.lock`,
+  `gui/Cargo.toml`, `gui/icons/` ou o próprio workflow): só gera, e os instaladores ficam
+  como artefatos da execução, para testar.
+- **Tag `v*`**: gera e anexa à release da tag. Se a release ainda não existir, cria um
+  **rascunho** (não publicado), para alguém escrever as notas e anexar o `.dmg`.
+- **Manual**: `gh workflow run instaladores.yml -f tag=v0.2.0` gera a partir da `main`
+  e anexa à release informada. Sem `tag`, só gera os artefatos.
+
+O workflow falha se a versão de `gui/Cargo.toml` não for a da tag, para não anexar
+binários de outra versão. Anexar a uma release publicada é uma ação pública: confirme
+com o usuário antes de criar a tag ou disparar com `tag`.
+
+Ordem sugerida para uma versão nova: mude a versão nos dois `Cargo.toml` → gere o `.dmg`
+no Mac → `gh release create vX.Y.Z <dmg> --prerelease --notes-file …` (isso cria a tag e
+dispara o workflow, que anexa os instaladores de Windows e Linux na mesma release) →
+acompanhe com `gh run watch`.
+
+Para conferir os artefatos de uma execução: `gh run download <id> -D <pasta>`.
 
 ## Problemas comuns
 
@@ -115,3 +135,5 @@ pública — confirme com o usuário antes.
   O PNG de 256 px também é embutido na janela da GUI (`gui/src/main.rs`).
 - **Erro de formato não suportado:** o formato pedido não é do sistema atual (ex.: `-f
   dmg` no Linux). Use o workflow de release.
+- **Ícone do Windows:** `gui/icons/icon.ico` (PNGs de 16, 32, 48 e 256 px) é usado pelo
+  `.msi` e pelo instalador NSIS. Ao mudar o `icon.svg`, gere o `.ico` de novo.

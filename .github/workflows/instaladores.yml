@@ -1,0 +1,143 @@
+# Gera os instaladores de Windows (.exe NSIS e .msi WiX) e Linux (.deb e .AppImage)
+# com o cargo-packager, sem assinatura de código.
+#
+# - Pull request que mexe no empacotamento: só gera e guarda como artefatos (para testar).
+# - Tag v*: gera e anexa à release da tag (cria um rascunho se a release não existir).
+# - Manual (Actions → Instaladores → Run workflow): gera a partir do branch escolhido e,
+#   se informada uma tag, anexa à release dela. A versão do código precisa ser a da tag.
+#
+# O .dmg do macOS continua sendo gerado à mão (skill gerar-instaladores).
+
+name: Instaladores
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/instaladores.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "gui/Cargo.toml"
+      - "gui/icons/**"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag de uma release para anexar os instaladores (vazio: só gera os artefatos)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instaladores-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGER_VERSION: 0.11.8
+  # Tag de destino: a da execução manual ou a que disparou o workflow.
+  RELEASE_TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            formats: nsis,wix
+            files: "dist/*.exe dist/*.msi"
+          # 22.04 em vez de 24.04: binários ligados a uma glibc mais antiga rodam em mais distribuições.
+          - name: Linux x64
+            os: ubuntu-22.04
+            formats: deb,appimage
+            files: "dist/*.deb dist/*.AppImage"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Confere a versão com a tag
+        if: env.RELEASE_TAG != ''
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' gui/Cargo.toml | head -1)
+          if [ "v$version" != "$RELEASE_TAG" ]; then
+            echo "::error::gui/Cargo.toml está na versão $version, mas a tag é $RELEASE_TAG"
+            exit 1
+          fi
+
+      - name: Bibliotecas de sistema (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libgl1-mesa-dev
+
+      # Instala a versão fixada em rust-toolchain.toml.
+      - name: Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: cargo-packager
+        run: cargo install cargo-packager --version ${{ env.PACKAGER_VERSION }} --locked
+
+      # O cargo-packager baixa sozinho o NSIS, o WiX e o linuxdeploy.
+      - name: Gera os instaladores
+        run: cargo packager -p cryptvault-gui --release -f ${{ matrix.formats }}
+
+      - name: Confere os arquivos
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(${{ matrix.files }})
+          ls -l "${files[@]}"
+          [ ${#files[@]} -eq 2 ] || { echo "::error::esperava 2 instaladores, achei ${#files[@]}"; exit 1; }
+          if [ "$RUNNER_OS" = Linux ]; then
+            dpkg-deb -c dist/*.deb | grep -E "usr/bin/(cryptvault-gui|cryptvault)$"
+            [ "$(dpkg-deb -c dist/*.deb | grep -cE 'usr/bin/(cryptvault-gui|cryptvault)$')" -eq 2 ]
+          fi
+          sha256sum "${files[@]}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: instaladores-${{ runner.os }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+  publish:
+    name: Anexa à release
+    needs: build
+    if: github.event_name != 'pull_request' && (inputs.tag != '' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: instaladores-*
+          merge-multiple: true
+          path: dist
+
+      - name: Envia para a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l dist
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            # Sem release ainda: cria um rascunho, para alguém escrever as notas e publicar.
+            gh release create "$RELEASE_TAG" --draft --prerelease \
+              --title "CryptVault $RELEASE_TAG" \
+              --notes "Instaladores gerados pelo workflow. Escreva as notas antes de publicar."
+          fi
+          gh release upload "$RELEASE_TAG" dist/* --clobber
+          echo "### SHA-256" >> "$GITHUB_STEP_SUMMARY"
+          (cd dist && sha256sum *) | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
