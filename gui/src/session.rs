@@ -12,8 +12,34 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, anyhow};
 
 use cryptvault::fsops::{self, Entry, Fs};
+use cryptvault::identity::{Identity, RecipientKey};
 use cryptvault::kdf::{Credentials, KdfParams};
-use cryptvault::volume::{HeaderSlot, OpenOptionsV, Volume, VolumeDevice};
+use cryptvault::keyslot::RecipientEntry;
+use cryptvault::volume::{HeaderSlot, OpenOptionsV, OpenedBy, Unlock, Volume, VolumeDevice};
+
+/// Como abrir um volume, já coletado da interface.
+pub enum UnlockReq {
+    Password(Credentials),
+    Identity {
+        path: PathBuf,
+        passphrase: Credentials,
+    },
+}
+
+impl UnlockReq {
+    /// Executa `f` com o desbloqueio pronto. Para identidade, carrega o arquivo
+    /// (Argon2): chame numa tarefa em segundo plano.
+    pub fn with<R>(&self, f: impl FnOnce(Unlock) -> Result<R>) -> Result<R> {
+        match self {
+            Self::Password(c) => f(Unlock::Password(c)),
+            Self::Identity { path, passphrase } => {
+                let id = Identity::load(path, passphrase, KdfParams::V1)
+                    .with_context(|| format!("identidade {}", path.display()))?;
+                f(Unlock::Identity(&id))
+            }
+        }
+    }
+}
 
 type Cmd = Box<dyn FnOnce(&mut Option<Fs>) + Send>;
 
@@ -88,6 +114,7 @@ pub struct Session {
     pub read_only: bool,
     pub protected: bool,
     pub used_backup: bool,
+    pub opened_by: OpenedBy,
     pub cipher: String,
     pub size: u64,
     pub free: u64,
@@ -101,11 +128,13 @@ pub struct Session {
     worker: FsWorker,
     thread: Option<JoinHandle<()>>,
     dev: VolumeDevice,
+    /// Mantido só para volumes externos, para gerenciar os destinatários.
+    volume: Option<Volume>,
 }
 
 pub struct OpenRequest {
     pub path: PathBuf,
-    pub creds: Credentials,
+    pub unlock: UnlockReq,
     pub read_only: bool,
     pub use_backup: bool,
     pub protect_hidden: Option<Credentials>,
@@ -113,16 +142,18 @@ pub struct OpenRequest {
 
 impl Session {
     pub fn open(id: usize, req: OpenRequest) -> Result<Self> {
-        let v = Volume::open(
-            &req.path,
-            &OpenOptionsV {
-                creds: &req.creds,
-                kdf: KdfParams::V1,
-                read_only: req.read_only,
-                use_backup: req.use_backup,
-                protect_hidden: req.protect_hidden.as_ref(),
-            },
-        )?;
+        let v = req.unlock.with(|unlock| {
+            Ok(Volume::open(
+                &req.path,
+                &OpenOptionsV {
+                    unlock,
+                    kdf: KdfParams::V1,
+                    read_only: req.read_only,
+                    use_backup: req.use_backup,
+                    protect_hidden: req.protect_hidden.as_ref(),
+                },
+            )?)
+        })?;
         let dev = v.device()?;
         let (worker, thread, fat, label) = FsWorker::start(dev.clone())?;
         let mut s = Self {
@@ -132,6 +163,7 @@ impl Session {
             read_only: req.read_only,
             protected: v.is_hidden_protected(),
             used_backup: v.used_backup,
+            opened_by: v.opened_by,
             cipher: v.header.cipher.name(),
             size: v.header.data_size,
             free: 0,
@@ -143,10 +175,16 @@ impl Session {
             worker,
             thread: Some(thread),
             dev,
+            volume: None,
         };
-        // `v` (cabeçalho com as chaves mestras) é descartado e zerado aqui;
-        // as chaves ficam apenas no dispositivo, enquanto o volume estiver aberto.
-        drop(v);
+        // Volume oculto: `v` (cabeçalho com as chaves mestras) é descartado e zerado
+        // aqui, e as chaves ficam apenas no dispositivo. Volume externo: `v` fica na
+        // sessão para gerenciar os destinatários, e é zerado ao fechar.
+        if v.slot == HeaderSlot::Outer {
+            s.volume = Some(v);
+        } else {
+            drop(v);
+        }
         s.refresh()?;
         Ok(s)
     }
@@ -156,6 +194,28 @@ impl Session {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
+    }
+
+    pub fn can_have_recipients(&self) -> bool {
+        self.volume.is_some()
+    }
+
+    fn volume(&mut self) -> Result<&mut Volume> {
+        self.volume
+            .as_mut()
+            .ok_or_else(|| anyhow!("volumes ocultos não têm destinatários"))
+    }
+
+    pub fn recipients(&mut self) -> Result<Vec<RecipientEntry>> {
+        Ok(self.volume()?.recipients()?)
+    }
+
+    pub fn add_recipient(&mut self, rk: &RecipientKey, label: &str) -> Result<RecipientEntry> {
+        Ok(self.volume()?.add_recipient(rk, label)?)
+    }
+
+    pub fn remove_recipient(&mut self, index: usize) -> Result<RecipientEntry> {
+        Ok(self.volume()?.remove_recipient(index)?)
     }
 
     pub fn protection_tripped(&self) -> bool {
@@ -227,6 +287,7 @@ impl Session {
             None => Ok(()),
         });
         let sync = self.dev.sync().context("falha ao gravar no disco");
+        self.volume = None; // zera o cabeçalho (chaves mestras)
         // Fecha o canal para a thread terminar.
         self.worker = FsWorker { tx: channel().0 };
         if let Some(t) = self.thread.take() {

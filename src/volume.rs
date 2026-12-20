@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! offset                         conteúdo
-//! 0                              cabeçalho do volume externo (slot de 64 KiB)
+//! 0                              cabeçalho do volume externo (slot de 64 KiB;
+//!                                  vagas de destinatário em 4096..21032, ver `keyslot`)
 //! 64 KiB                         cabeçalho do volume oculto  (ou ruído aleatório)
 //! 128 KiB                        área de dados do volume externo
 //!   ...                            (o volume oculto, se existir, ocupa o FIM desta área)
@@ -26,7 +27,9 @@ use zeroize::Zeroizing;
 use crate::crypto::{Cascade, CipherSpec, XTS_KEY_LEN};
 use crate::error::{Error, Result, random_bytes};
 use crate::header::{FLAG_HIDDEN, HEADER_LEN, Header, MASTER_KEY_LEN};
+use crate::identity::{Identity, RecipientKey};
 use crate::kdf::{Credentials, KdfParams};
+use crate::keyslot::{self, Directory, NUM_SLOTS, RecipientEntry, SLOT_LEN};
 
 pub const SLOT_SIZE: u64 = 64 * 1024;
 pub const SECTOR_SIZE: u32 = 4096;
@@ -204,6 +207,23 @@ fn fill_random(file: &mut File, size: u64, progress: &mut impl FnMut(u64, u64)) 
     Ok(())
 }
 
+/// Como abrir o volume.
+#[derive(Clone, Copy)]
+pub enum Unlock<'a> {
+    /// Senha + keyfiles (volume externo ou oculto).
+    Password(&'a Credentials),
+    /// Identidade de um destinatário (só volume externo).
+    Identity(&'a Identity),
+}
+
+/// Por onde o volume foi aberto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenedBy {
+    Password,
+    /// Vaga de destinatário com este índice.
+    Recipient(usize),
+}
+
 /// Um volume aberto (externo ou oculto).
 pub struct Volume {
     file: File,
@@ -211,13 +231,14 @@ pub struct Volume {
     pub header: Header,
     pub slot: HeaderSlot,
     pub used_backup: bool,
+    pub opened_by: OpenedBy,
     /// Faixa absoluta (no arquivo) protegida contra escrita: o volume oculto.
     protected: Option<Range<u64>>,
     read_only: bool,
 }
 
 pub struct OpenOptionsV<'a> {
-    pub creds: &'a Credentials,
+    pub unlock: Unlock<'a>,
     pub kdf: KdfParams,
     pub read_only: bool,
     /// Usar as cópias de segurança dos cabeçalhos (fim do arquivo).
@@ -237,21 +258,42 @@ impl Volume {
             return Err(Error::WrongCredentials);
         }
 
-        // Tenta primeiro o cabeçalho externo e depois o oculto. As duas tentativas
-        // sempre custam um Argon2 cada quando a senha é do volume oculto, como no TrueCrypt.
         let mut found = None;
-        for slot in [HeaderSlot::Outer, HeaderSlot::Hidden] {
-            let raw = read_raw_header(&mut file, slot.offset(file_size, o.use_backup))?;
-            match Header::open(&raw, o.creds, o.kdf) {
-                Ok(h) => {
-                    found = Some((h, slot));
-                    break;
+        let mut opened_by = OpenedBy::Password;
+        match o.unlock {
+            Unlock::Password(creds) => {
+                // Tenta primeiro o cabeçalho externo e depois o oculto. As duas tentativas
+                // sempre custam um Argon2 cada quando a senha é do volume oculto, como no TrueCrypt.
+                for slot in [HeaderSlot::Outer, HeaderSlot::Hidden] {
+                    let raw = read_raw_header(&mut file, slot.offset(file_size, o.use_backup))?;
+                    match Header::open(&raw, creds, o.kdf) {
+                        Ok(h) => {
+                            found = Some((h, slot));
+                            break;
+                        }
+                        Err(Error::WrongCredentials) => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(Error::WrongCredentials) => continue,
-                Err(e) => return Err(e),
+            }
+            Unlock::Identity(id) => {
+                // Só o cabeçalho externo tem vagas (fase 1). Tenta as 8: cada tentativa é
+                // uma decapsulação X-Wing (frações de milissegundo), sem Argon2.
+                let base = HeaderSlot::Outer.offset(file_size, o.use_backup);
+                for i in 0..NUM_SLOTS {
+                    let raw = read_slot(&mut file, base, i)?;
+                    if let Some(h) = keyslot::open_slot(&raw, id, i)? {
+                        found = Some((h, HeaderSlot::Outer));
+                        opened_by = OpenedBy::Recipient(i);
+                        break;
+                    }
+                }
             }
         }
-        let (header, slot) = found.ok_or(Error::WrongCredentials)?;
+        let (header, slot) = found.ok_or(match o.unlock {
+            Unlock::Password(_) => Error::WrongCredentials,
+            Unlock::Identity(_) => Error::NotARecipient,
+        })?;
         validate_layout(&header, file_size)?;
         if (slot == HeaderSlot::Hidden) != header.is_hidden() {
             return Err(Error::CorruptHeader(
@@ -289,6 +331,7 @@ impl Volume {
             header,
             slot,
             used_backup: o.use_backup,
+            opened_by,
             protected,
             read_only: o.read_only,
         })
@@ -308,11 +351,7 @@ impl Volume {
     /// Troca senha/keyfiles. As chaves mestras (e portanto os dados) não mudam:
     /// apenas os dois cabeçalhos deste volume são selados de novo.
     pub fn change_credentials(&mut self, new: &Credentials, kdf: KdfParams) -> Result<()> {
-        if self.read_only {
-            return Err(Error::InvalidArgument(
-                "volume aberto somente leitura".into(),
-            ));
-        }
+        self.require_writable()?;
         write_header_pair(
             &mut self.file,
             self.file_size,
@@ -325,21 +364,148 @@ impl Volume {
         Ok(())
     }
 
-    /// Regrava os cabeçalhos principais a partir do cabeçalho aberto (útil quando o
-    /// volume foi aberto pela cópia de segurança porque o principal estava danificado).
-    pub fn restore_primary_header(&mut self, creds: &Credentials, kdf: KdfParams) -> Result<()> {
+    /// Regrava o cabeçalho principal a partir da cópia de segurança (útil quando o
+    /// principal está danificado e o volume foi aberto com `use_backup`). Copia os bytes
+    /// da cópia, incluindo, no volume externo, as vagas e o diretório de destinatários.
+    pub fn restore_primary_header(&mut self) -> Result<()> {
+        self.require_writable()?;
+        if !self.used_backup {
+            return Err(Error::InvalidArgument(
+                "abra o volume pela cópia de segurança do cabeçalho para restaurá-lo".into(),
+            ));
+        }
+        let len = match self.slot {
+            HeaderSlot::Outer => keyslot::AREA_END,
+            HeaderSlot::Hidden => HEADER_LEN as u64,
+        } as usize;
+        let mut buf = vec![0u8; len];
+        self.file
+            .seek(SeekFrom::Start(self.slot.offset(self.file_size, true)))?;
+        self.file.read_exact(&mut buf)?;
+        self.file
+            .seek(SeekFrom::Start(self.slot.offset(self.file_size, false)))?;
+        self.file.write_all(&buf)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    fn require_writable(&self) -> Result<()> {
         if self.read_only {
             return Err(Error::InvalidArgument(
                 "volume aberto somente leitura".into(),
             ));
         }
-        let raw = self.header.seal(creds, kdf)?;
-        self.file
-            .seek(SeekFrom::Start(self.slot.offset(self.file_size, false)))?;
-        self.file.write_all(&raw)?;
+        Ok(())
+    }
+
+    fn require_outer(&self) -> Result<()> {
+        if self.slot != HeaderSlot::Outer {
+            return Err(Error::InvalidArgument(
+                "volumes ocultos não aceitam destinatários (eles revelariam que o volume oculto existe)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lê o diretório de destinatários (da cópia em uso; se estiver danificada, da outra).
+    /// Volume sem diretório = nenhum destinatário.
+    fn load_directory(&mut self) -> Result<Directory> {
+        for backup in [self.used_backup, !self.used_backup] {
+            let mut raw = [0u8; keyslot::DIR_LEN];
+            let off = HeaderSlot::Outer.offset(self.file_size, backup) + keyslot::DIR_OFF;
+            self.file.seek(SeekFrom::Start(off))?;
+            self.file.read_exact(&mut raw)?;
+            if let Some(d) = Directory::open(&raw, &self.header.master_keys) {
+                return Ok(d);
+            }
+        }
+        Ok(Directory::default())
+    }
+
+    /// Grava uma vaga e o diretório nas duas cópias do cabeçalho externo.
+    fn write_slot_and_dir(
+        &mut self,
+        index: usize,
+        slot: &[u8; SLOT_LEN],
+        dir: &Directory,
+    ) -> Result<()> {
+        for backup in [false, true] {
+            let base = HeaderSlot::Outer.offset(self.file_size, backup);
+            self.file.seek(SeekFrom::Start(
+                base + keyslot::SLOTS_OFF + (index * SLOT_LEN) as u64,
+            ))?;
+            self.file.write_all(slot)?;
+            let raw = dir.seal(&self.header.master_keys)?;
+            self.file.seek(SeekFrom::Start(base + keyslot::DIR_OFF))?;
+            self.file.write_all(&raw)?;
+        }
         self.file.sync_all()?;
         Ok(())
     }
+
+    /// Destinatários do volume (vazio para volumes ocultos).
+    pub fn recipients(&mut self) -> Result<Vec<RecipientEntry>> {
+        if self.slot != HeaderSlot::Outer {
+            return Ok(Vec::new());
+        }
+        Ok(self.load_directory()?.entries())
+    }
+
+    /// Dá acesso ao volume para o dono desta chave pública.
+    pub fn add_recipient(&mut self, rk: &RecipientKey, label: &str) -> Result<RecipientEntry> {
+        self.require_writable()?;
+        self.require_outer()?;
+        let mut dir = self.load_directory()?;
+        let fp = rk.fingerprint();
+        if let Some(e) = dir.find(&fp) {
+            return Err(Error::InvalidArgument(format!(
+                "esta chave já é destinatária deste volume (vaga {}, \"{}\")",
+                e.index, e.label
+            )));
+        }
+        let index = dir.free_index().ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "todas as {NUM_SLOTS} vagas de destinatário estão ocupadas"
+            ))
+        })?;
+        dir.set(index, label, fp);
+        let slot = keyslot::seal_slot(&self.header, rk, index)?;
+        self.write_slot_and_dir(index, &slot, &dir)?;
+        Ok(dir.get(index).cloned().expect("acabou de ser definida"))
+    }
+
+    /// Remove o acesso de um destinatário: a vaga é sobrescrita com ruído nas duas cópias.
+    /// Não desfaz o acesso que ele já teve (ver a proposta).
+    pub fn remove_recipient(&mut self, index: usize) -> Result<RecipientEntry> {
+        self.require_writable()?;
+        self.require_outer()?;
+        if index >= NUM_SLOTS {
+            return Err(Error::InvalidArgument(format!(
+                "vaga inválida: {index} (use 0 a {})",
+                NUM_SLOTS - 1
+            )));
+        }
+        let mut dir = self.load_directory()?;
+        let entry = dir
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::InvalidArgument(format!("a vaga {index} está vazia")))?;
+        dir.clear(index);
+        let mut noise = [0u8; SLOT_LEN];
+        random_bytes(&mut noise)?;
+        self.write_slot_and_dir(index, &noise, &dir)?;
+        Ok(entry)
+    }
+}
+
+fn read_slot(file: &mut File, header_base: u64, index: usize) -> Result<[u8; SLOT_LEN]> {
+    let mut raw = [0u8; SLOT_LEN];
+    file.seek(SeekFrom::Start(
+        header_base + keyslot::SLOTS_OFF + (index * SLOT_LEN) as u64,
+    ))?;
+    file.read_exact(&mut raw)?;
+    Ok(raw)
 }
 
 fn read_raw_header(file: &mut File, offset: u64) -> Result<[u8; HEADER_LEN]> {

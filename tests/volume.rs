@@ -5,7 +5,9 @@ use cryptvault::crypto::CipherSpec;
 use cryptvault::error::Error;
 use cryptvault::fsops;
 use cryptvault::kdf::{Credentials, KdfParams};
-use cryptvault::volume::{self, CreateOptions, HeaderSlot, OpenOptionsV, SLOT_SIZE, Volume};
+use cryptvault::volume::{
+    self, CreateOptions, HeaderSlot, OpenOptionsV, SLOT_SIZE, Unlock, Volume,
+};
 
 const MB: u64 = 1 << 20;
 const NOKF: &[&Path] = &[];
@@ -41,7 +43,7 @@ fn open<'a>(
     Volume::open(
         p,
         &OpenOptionsV {
-            creds: c,
+            unlock: Unlock::Password(c),
             kdf: KdfParams::TEST,
             read_only: false,
             use_backup: false,
@@ -235,7 +237,7 @@ fn change_password_keeps_data_and_backup_header_works() {
     let mut v = Volume::open(
         &p,
         &OpenOptionsV {
-            creds: &c,
+            unlock: Unlock::Password(&c),
             kdf: KdfParams::TEST,
             read_only: false,
             use_backup: true,
@@ -243,7 +245,7 @@ fn change_password_keeps_data_and_backup_header_works() {
         },
     )
     .unwrap();
-    v.restore_primary_header(&c, KdfParams::TEST).unwrap();
+    v.restore_primary_header().unwrap();
     drop(v);
     let v = open(&p, &c, None).unwrap();
     let fs = fsops::mount(v.device().unwrap()).unwrap();

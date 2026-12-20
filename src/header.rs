@@ -27,7 +27,7 @@ use crate::kdf::{Credentials, KdfParams};
 pub const HEADER_LEN: usize = 512;
 const SALT_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
-const BODY_LEN: usize = 400;
+pub(crate) const BODY_LEN: usize = 400;
 const TAG_LEN: usize = 16;
 const BODY_OFF: usize = SALT_LEN + NONCE_LEN;
 const TAG_OFF: usize = BODY_OFF + BODY_LEN;
@@ -60,7 +60,7 @@ impl Header {
         self.flags & FLAG_HIDDEN != 0
     }
 
-    fn encode_body(&self) -> Zeroizing<[u8; BODY_LEN]> {
+    pub(crate) fn encode_body(&self) -> Zeroizing<[u8; BODY_LEN]> {
         let mut b = Zeroizing::new([0u8; BODY_LEN]);
         b[0..4].copy_from_slice(MAGIC);
         b[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -76,7 +76,7 @@ impl Header {
         b
     }
 
-    fn decode_body(b: &[u8; BODY_LEN]) -> Result<Self> {
+    pub(crate) fn decode_body(b: &[u8; BODY_LEN]) -> Result<Self> {
         if &b[0..4] != MAGIC {
             return Err(Error::CorruptHeader("assinatura inválida"));
         }

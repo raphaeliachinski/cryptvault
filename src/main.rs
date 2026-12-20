@@ -7,8 +7,9 @@ use zeroize::Zeroizing;
 
 use cryptvault::crypto::CipherSpec;
 use cryptvault::fsops;
+use cryptvault::identity::{Identity, RecipientKey};
 use cryptvault::kdf::{Credentials, KdfParams};
-use cryptvault::volume::{self, CreateOptions, HeaderSlot, OpenOptionsV, Volume};
+use cryptvault::volume::{self, CreateOptions, HeaderSlot, OpenOptionsV, OpenedBy, Unlock, Volume};
 
 #[derive(Parser)]
 #[command(
@@ -26,6 +27,10 @@ struct Auth {
     /// Keyfile (pode repetir). A ordem não importa.
     #[arg(short = 'k', long = "keyfile")]
     keyfiles: Vec<PathBuf>,
+    /// Abre com uma identidade (.cvid) em vez da senha do volume. Só para o volume
+    /// externo, e só se a chave pública dela tiver sido adicionada com `recipient-add`.
+    #[arg(short = 'i', long, conflicts_with = "keyfiles")]
+    identity: Option<PathBuf>,
     /// Lê a senha da primeira linha da entrada padrão (para scripts).
     #[arg(long)]
     password_stdin: bool,
@@ -138,6 +143,66 @@ enum Cmd {
         #[command(flatten)]
         auth: Auth,
     },
+    /// Dá acesso ao volume externo para o dono de uma chave pública (.cvpub).
+    RecipientAdd {
+        volume: PathBuf,
+        /// Chave pública do destinatário (gerada com `identity-gen` ou `identity-pub`).
+        public_key: PathBuf,
+        /// Nome do destinatário (padrão: nome do arquivo da chave). Fica cifrado no volume.
+        #[arg(long)]
+        label: Option<String>,
+        #[command(flatten)]
+        auth: Auth,
+    },
+    /// Lista os destinatários do volume.
+    RecipientList {
+        volume: PathBuf,
+        #[command(flatten)]
+        auth: Auth,
+    },
+    /// Remove o acesso de um destinatário (pelo número da vaga, ver `recipient-list`).
+    RecipientRemove {
+        volume: PathBuf,
+        slot: usize,
+        #[command(flatten)]
+        auth: Auth,
+    },
+    /// Cria uma identidade (.cvid) e a sua chave pública (.cvpub, ao lado).
+    IdentityGen {
+        output: PathBuf,
+        /// Nome do dono da identidade.
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Lê a frase-senha da entrada padrão.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Mostra a chave pública de uma identidade (para compartilhar).
+    IdentityPub {
+        identity: PathBuf,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Mostra a impressão digital de uma chave pública (.cvpub) ou identidade (.cvid).
+    IdentityFingerprint {
+        file: PathBuf,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Mostra o código de recuperação de uma identidade, para imprimir e guardar.
+    IdentityRecoveryCode {
+        identity: PathBuf,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Recria uma identidade a partir do código de recuperação.
+    IdentityRecover {
+        output: PathBuf,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
     /// Gera um keyfile aleatório.
     KeyfileGen {
         output: PathBuf,
@@ -195,8 +260,37 @@ fn creds(auth: &Auth, prompt: &str) -> Result<Credentials> {
     Ok(Credentials::new(pw.as_bytes(), &auth.keyfiles)?)
 }
 
+fn load_identity(path: &Path, from_stdin: bool) -> Result<Identity> {
+    let pw = read_password("Frase-senha da identidade: ", from_stdin)?;
+    let c = Credentials::new(pw.as_bytes(), &[] as &[&Path])?;
+    Identity::load(path, &c, KdfParams::V1)
+        .with_context(|| format!("não foi possível abrir {}", path.display()))
+}
+
+/// Grava uma identidade nova, pedindo a frase-senha que a protege.
+fn save_identity(id: &Identity, path: &Path, from_stdin: bool) -> Result<()> {
+    if path.exists() {
+        bail!("{} já existe", path.display());
+    }
+    let pw = new_password("da identidade (frase-senha)", from_stdin)?;
+    let c = Credentials::new(pw.as_bytes(), &[] as &[&Path])?;
+    id.save(path, &c, KdfParams::V1)?;
+    Ok(())
+}
+
 fn open(path: &Path, auth: &Auth, read_only: bool, protect: Option<&Protect>) -> Result<Volume> {
-    let c = creds(auth, "Senha: ")?;
+    let unlock_id;
+    let unlock_pw;
+    let unlock = match &auth.identity {
+        Some(idp) => {
+            unlock_id = load_identity(idp, auth.password_stdin)?;
+            Unlock::Identity(&unlock_id)
+        }
+        None => {
+            unlock_pw = creds(auth, "Senha: ")?;
+            Unlock::Password(&unlock_pw)
+        }
+    };
     let hidden_creds = match protect {
         Some(p) if p.protect_hidden => {
             let pw = read_password(
@@ -210,7 +304,7 @@ fn open(path: &Path, auth: &Auth, read_only: bool, protect: Option<&Protect>) ->
     let v = Volume::open(
         path,
         &OpenOptionsV {
-            creds: &c,
+            unlock,
             kdf: KdfParams::V1,
             read_only,
             use_backup: auth.backup_header,
@@ -281,6 +375,11 @@ fn run() -> Result<()> {
             auth,
         } => {
             let cipher = CipherSpec::parse(&cipher)?;
+            if auth.identity.is_some() {
+                bail!(
+                    "--identity não se aplica a create: crie com senha e depois use recipient-add"
+                );
+            }
             if volume.exists() {
                 bail!("{} já existe", volume.display());
             }
@@ -362,6 +461,15 @@ fn run() -> Result<()> {
                 fs.fat_type(),
                 fs.volume_label().trim()
             );
+            drop(fs);
+            if v.slot == HeaderSlot::Outer {
+                let mut v = v;
+                let n = v.recipients()?.len();
+                println!("Destinatários: {n} de {}", cryptvault::keyslot::NUM_SLOTS);
+                if let OpenedBy::Recipient(i) = v.opened_by {
+                    println!("Aberto por:    identidade (vaga {i})");
+                }
+            }
         }
         Cmd::Ls { volume, path, auth } => {
             let v = open(&volume, &auth, true, None)?;
@@ -425,6 +533,9 @@ fn run() -> Result<()> {
             auth,
         } => {
             let mut v = open(&volume, &auth, false, None)?;
+            if let OpenedBy::Recipient(_) = v.opened_by {
+                eprintln!("Volume aberto por identidade: definindo uma nova senha.");
+            }
             let pw = new_password("NOVA", auth.password_stdin)?;
             let new = Credentials::new(pw.as_bytes(), &new_keyfiles)?;
             v.change_credentials(&new, KdfParams::V1)?;
@@ -440,19 +551,140 @@ fn run() -> Result<()> {
         Cmd::RestoreHeader { volume, auth } => {
             let mut auth = auth;
             auth.backup_header = true;
-            let c = creds(&auth, "Senha: ")?;
-            let mut v = Volume::open(
-                &volume,
-                &OpenOptionsV {
-                    creds: &c,
-                    kdf: KdfParams::V1,
-                    read_only: false,
-                    use_backup: true,
-                    protect_hidden: None,
-                },
-            )?;
-            v.restore_primary_header(&c, KdfParams::V1)?;
+            let mut v = open(&volume, &auth, false, None)?;
+            v.restore_primary_header()?;
             eprintln!("Cabeçalho principal restaurado a partir da cópia de segurança.");
+        }
+        Cmd::RecipientAdd {
+            volume,
+            public_key,
+            label,
+            auth,
+        } => {
+            let rk = RecipientKey::load(&public_key)?;
+            let label = label.unwrap_or_else(|| {
+                public_key
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let mut v = open(&volume, &auth, false, None)?;
+            let first = v.slot == HeaderSlot::Outer && v.recipients()?.is_empty();
+            let e = v.add_recipient(&rk, &label)?;
+            eprintln!(
+                "Destinatário \"{}\" adicionado na vaga {}.",
+                e.label, e.index
+            );
+            eprintln!("Impressão digital: {}", e.fingerprint);
+            eprintln!(
+                "Confira a impressão digital com o destinatário por outro canal (pessoalmente, por telefone): \
+                 é assim que se garante que a chave não foi trocada no caminho."
+            );
+            if first {
+                eprintln!(
+                    "aviso: com destinatários, quem inspecionar o arquivo consegue reconhecer que ele é um volume \
+                     CryptVault (o volume oculto, se existir, continua indetectável)."
+                );
+            }
+        }
+        Cmd::RecipientList { volume, auth } => {
+            let mut v = open(&volume, &auth, true, None)?;
+            if v.slot == HeaderSlot::Hidden {
+                eprintln!("Volumes ocultos não têm destinatários.");
+                return Ok(());
+            }
+            let list = v.recipients()?;
+            if list.is_empty() {
+                eprintln!("Nenhum destinatário.");
+            }
+            for e in list {
+                let you = if v.opened_by == OpenedBy::Recipient(e.index) {
+                    "  (você)"
+                } else {
+                    ""
+                };
+                println!("{}  {}  {}{you}", e.index, e.fingerprint, e.label);
+            }
+        }
+        Cmd::RecipientRemove { volume, slot, auth } => {
+            let mut v = open(&volume, &auth, false, None)?;
+            let e = v.remove_recipient(slot)?;
+            eprintln!("Destinatário \"{}\" removido (vaga {}).", e.label, e.index);
+            eprintln!(
+                "Atenção: isso impede novas aberturas com essa identidade, mas não desfaz o acesso que já houve: \
+                 quem abriu o volume antes pode ter guardado cópias dos arquivos ou das chaves."
+            );
+        }
+        Cmd::IdentityGen {
+            output,
+            label,
+            password_stdin,
+        } => {
+            let pub_path = output.with_extension("cvpub");
+            if pub_path.exists() {
+                bail!("{} já existe", pub_path.display());
+            }
+            let id = Identity::generate(&label)?;
+            save_identity(&id, &output, password_stdin)?;
+            let pk = id.public_key();
+            std::fs::write(&pub_path, format!("{}\n", pk.to_text()))?;
+            eprintln!(
+                "Identidade:        {} (secreta, protegida pela frase-senha)",
+                output.display()
+            );
+            eprintln!(
+                "Chave pública:     {} (compartilhe à vontade)",
+                pub_path.display()
+            );
+            eprintln!("Impressão digital: {}", pk.fingerprint());
+            eprintln!(
+                "Dica: gere um código de recuperação com `cryptvault identity-recovery-code {}` e guarde-o impresso.",
+                output.display()
+            );
+        }
+        Cmd::IdentityPub {
+            identity,
+            password_stdin,
+        } => {
+            let id = load_identity(&identity, password_stdin)?;
+            println!("{}", id.public_key().to_text());
+        }
+        Cmd::IdentityFingerprint {
+            file,
+            password_stdin,
+        } => {
+            let head = std::fs::read(&file)?;
+            let pk = if head.starts_with(b"cvpub1") {
+                RecipientKey::load(&file)?
+            } else {
+                load_identity(&file, password_stdin)?.public_key()
+            };
+            println!("{}", pk.fingerprint());
+        }
+        Cmd::IdentityRecoveryCode {
+            identity,
+            password_stdin,
+        } => {
+            let id = load_identity(&identity, password_stdin)?;
+            eprintln!(
+                "Código de recuperação. Quem tiver este código tem a identidade: guarde-o como guardaria a senha \
+                 (impresso, num lugar seguro)."
+            );
+            println!("{}", *id.recovery_code());
+        }
+        Cmd::IdentityRecover {
+            output,
+            label,
+            password_stdin,
+        } => {
+            if output.exists() {
+                bail!("{} já existe", output.display());
+            }
+            let code = read_password("Código de recuperação: ", password_stdin)?;
+            let id = Identity::from_recovery_code(&code, &label)?;
+            save_identity(&id, &output, password_stdin)?;
+            eprintln!("Identidade recriada: {}", output.display());
+            eprintln!("Impressão digital:   {}", id.public_key().fingerprint());
         }
         Cmd::KeyfileGen { output, size } => {
             if size < 32 {

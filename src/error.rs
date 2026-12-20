@@ -10,6 +10,15 @@ pub enum Error {
     #[error("senha/keyfiles incorretos ou o arquivo não é um volume CryptVault")]
     WrongCredentials,
 
+    /// Nenhuma vaga de destinatário do volume abre com esta identidade.
+    #[error(
+        "esta identidade não tem acesso a este volume (ou o arquivo não é um volume CryptVault)"
+    )]
+    NotARecipient,
+
+    #[error("frase-senha da identidade incorreta")]
+    WrongIdentityPassphrase,
+
     #[error("cabeçalho corrompido: {0}")]
     CorruptHeader(&'static str),
 

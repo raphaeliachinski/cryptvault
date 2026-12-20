@@ -17,6 +17,10 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "ze
 sha2 = "0.11.3"
 getrandom = "0.4"
 zeroize = { version = "1.9.2", features = ["derive"] }
+# Destinatários (chave pública pós-quântica híbrida: ML-KEM-768 + X25519)
+x-wing = { version = "0.1.1", features = ["getrandom", "zeroize"] }
+hkdf = "0.13.0"
+data-encoding = "2.11.1"
 # Sistema de arquivos dentro do volume
 fatfs = "0.3.6"
 # CLI

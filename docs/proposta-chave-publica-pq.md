@@ -1,6 +1,8 @@
 # Proposta: abrir volumes com chave pública pós-quântica
 
-**Estado:** proposta, em discussão. Nada aqui está implementado.
+**Estado:** fase 1 implementada (biblioteca, CLI e GUI). A fase 2 continua em aberto.
+As diferenças entre o desenho original e a implementação estão em
+[Decisões da implementação](#decisões-da-implementação-fase-1), no fim do documento.
 
 ## Resumo
 
@@ -96,12 +98,11 @@ ss                 = X-Wing.Decaps(sk, ct)
 chave_do_slot      = HKDF-SHA-256(ikm = ss, salt = ct,
                                   info = "cryptvault-keyslot-v1" || tipo_do_cabeçalho || índice_do_slot)
 corpo_do_cabeçalho = XChaCha20-Poly1305.Open(chave_do_slot, nonce, corpo_cifrado,
-                                             aad = "cryptvault-keyslot-v1" || índice_do_slot)
+                                             aad = "cryptvault-keyslot-v1" || tipo_do_cabeçalho || índice_do_slot)
 ```
 
 O `info` e o `aad` vinculam o slot à sua posição e ao tipo de cabeçalho (externo ou
-oculto), para impedir que um slot seja copiado para outra posição ou outro volume e
-aceito ali. O corpo é o mesmo de 400 bytes do cabeçalho por senha (`src/header.rs`).
+oculto), para impedir que um slot seja copiado para outra posição e aceito ali. O corpo é o mesmo de 400 bytes do cabeçalho por senha (`src/header.rs`).
 
 ## Formato em disco
 
@@ -227,8 +228,7 @@ GUI:
 - Vetores de teste oficiais do rascunho do X-Wing.
 - Ida e volta: adicionar destinatário → abrir por identidade → conferir que os dados
   batem com a abertura por senha.
-- Identidade errada, slot adulterado e slot copiado para outra posição ou outro volume:
-  todos devem falhar.
+- Identidade errada, slot adulterado e slot copiado para outra posição: todos devem falhar.
 - Abrir por senha continua igual com 0 e com 8 slots ocupados; volumes v0.1 sem slots
   continuam abrindo.
 - `passwd` não afeta os slots, e `recipient-remove` não afeta a senha.
@@ -254,3 +254,43 @@ GUI:
    texto longo de qualquer forma.
 3. **Esperar a fase 2 antes de lançar?** Lançar a fase 1 dá o recurso antes, ao custo de o
    volume externo com destinatários ser reconhecível como CryptVault.
+
+## Decisões da implementação (fase 1)
+
+O que mudou ou foi decidido ao implementar:
+
+1. **Questões em aberto.** Ficaram **8 vagas**. A fase 1 foi lançada sem esperar a fase 2,
+   com o aviso de que o volume externo com destinatários fica reconhecível.
+2. **Diretório de destinatários.** O rótulo não fica dentro de cada vaga, e sim num
+   **diretório** separado (bytes 20480..21032 do slot de cabeçalho), com o rótulo e a
+   impressão digital de cada vaga. Ele é cifrado com XChaCha20-Poly1305, com uma chave
+   derivada das chaves mestras por HKDF. Assim, quem abre o volume **pela senha** também
+   consegue listar os destinatários (dentro de cada vaga, só o próprio destinatário veria o
+   rótulo). De fora, o diretório parece ruído. O diretório também diz quais vagas estão
+   livres; se ele estiver danificado nas duas cópias, o volume é tratado como sem
+   destinatários.
+3. **Vínculo ao volume.** A vaga é vinculada à posição e ao tipo de cabeçalho, mas não ao
+   arquivo: não existe, antes de abrir o volume, nenhum identificador estável dele (tudo é
+   ruído por desenho). Copiar a área de cabeçalho de um volume para outro arquivo equivale
+   a copiar o cabeçalho por senha, o que já era possível: abre-se o volume de origem por
+   cima dos dados do destino, que viram lixo. Isso não revela nada do volume de destino.
+4. **Código de recuperação.** Em vez de 24 palavras, a semente vai em **Base32 com
+   checksum**, em 11 grupos de 5 caracteres (`XXXXX-XXXXX-…`). Não depende de uma lista de
+   palavras e detecta erros de digitação.
+5. **Formato do `.cvpub`.** `cvpub1` + Base64 URL-safe de (chave pública || 4 bytes de
+   SHA-256), cerca de 1630 caracteres. Bech32 foi descartado: não ajudaria num texto
+   desse tamanho.
+6. **Restaurar cabeçalho.** `restore-header` agora copia os bytes da cópia de segurança
+   para o cabeçalho principal (cabeçalho por senha, vagas e diretório) em vez de selar o
+   cabeçalho de novo. Assim também funciona para quem abre por identidade.
+7. **Recuperação de senha.** Quem abre por identidade pode definir uma nova senha
+   (`passwd -i`). É o uso de "chave de recuperação" da proposta.
+8. **Comandos da CLI**, além dos previstos: `identity-recovery-code` e `identity-recover`.
+   O `identity-gen` grava o `.cvpub` ao lado do `.cvid`. Qualquer comando que abre o volume
+   aceita `-i/--identity`.
+9. **GUI.** O diálogo de abrir (e os de trocar senha e restaurar cabeçalho) tem a opção
+   "Identidade"; o volume aberto mostra o botão **Destinatários**; o menu Ferramentas cria,
+   mostra o código de recuperação e recupera identidades.
+10. **Vetor de teste.** O vetor 1 do rascunho 06 do X-Wing está em
+    `tests/data/xwing-draft06-vetor1.txt`, e o teste confere que a semente gera a chave
+    pública e o segredo compartilhado esperados.

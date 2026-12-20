@@ -3,10 +3,13 @@ use std::path::PathBuf;
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 
 use cryptvault::crypto::CipherSpec;
+use cryptvault::identity::{Identity, RecipientKey};
 use cryptvault::kdf::KdfParams;
-use cryptvault::volume::{self, CreateOptions, OpenOptionsV, Volume};
+use cryptvault::keyslot::{NUM_SLOTS, RecipientEntry};
+use cryptvault::volume::{self, CreateOptions, OpenOptionsV, OpenedBy, Volume};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::creds::CredsInput;
+use crate::creds::{CredsInput, UnlockInput, file_row};
 use crate::jobs::{Job, Outcome};
 use crate::session::{OpenRequest, Session};
 
@@ -33,10 +36,14 @@ pub struct App {
 }
 
 enum Dialog {
-    Open(OpenDialog),
+    Open(Box<OpenDialog>),
     Create(Box<CreateDialog>),
-    Passwd(PasswdDialog),
-    Restore(RestoreDialog),
+    Passwd(Box<PasswdDialog>),
+    Restore(Box<RestoreDialog>),
+    Recipients(Box<RecipientsDialog>),
+    NewIdentity(Box<NewIdentityDialog>),
+    RecoveryCode(Box<RecoveryCodeDialog>),
+    RecoverIdentity(Box<RecoverIdentityDialog>),
     NewFolder(String),
     Rename {
         from: String,
@@ -54,7 +61,7 @@ enum Dialog {
 
 struct OpenDialog {
     path: String,
-    creds: CredsInput,
+    unlock: UnlockInput,
     read_only: bool,
     use_backup: bool,
     protect: bool,
@@ -65,7 +72,7 @@ impl OpenDialog {
     fn new(path: String) -> Self {
         Self {
             path,
-            creds: CredsInput::new("open"),
+            unlock: UnlockInput::new("open"),
             read_only: false,
             use_backup: false,
             protect: false,
@@ -89,13 +96,45 @@ struct CreateDialog {
 
 struct PasswdDialog {
     path: String,
-    current: CredsInput,
+    current: UnlockInput,
     new: CredsInput,
 }
 
 struct RestoreDialog {
     path: String,
-    creds: CredsInput,
+    unlock: UnlockInput,
+}
+
+struct RecipientsDialog {
+    session: usize,
+    list: Vec<RecipientEntry>,
+    you: Option<usize>,
+    read_only: bool,
+    key_path: String,
+    label: String,
+    /// Impressão digital (ou erro) da chave escolhida, recalculada quando o caminho muda.
+    preview: Option<Result<String, String>>,
+    preview_for: String,
+    confirm_remove: Option<usize>,
+    notice: Option<String>,
+}
+
+struct NewIdentityDialog {
+    path: String,
+    label: String,
+    pass: CredsInput,
+}
+
+struct RecoveryCodeDialog {
+    path: String,
+    pass: CredsInput,
+}
+
+struct RecoverIdentityDialog {
+    code: Zeroizing<String>,
+    path: String,
+    label: String,
+    pass: CredsInput,
 }
 
 /// Ações coletadas durante o desenho e executadas depois (evita conflitos de empréstimo).
@@ -105,6 +144,12 @@ enum Action {
     StartCreate,
     StartPasswd,
     StartRestore,
+    ShowRecipients,
+    AddRecipient,
+    RemoveRecipient(usize),
+    StartNewIdentity,
+    StartRecoveryCode,
+    StartRecoverIdentity,
     GenKeyfile,
     CloseDialog,
     Select(usize),
@@ -256,6 +301,12 @@ impl App {
             Action::StartCreate => self.start_create(ctx),
             Action::StartPasswd => self.start_passwd(ctx),
             Action::StartRestore => self.start_restore(ctx),
+            Action::ShowRecipients => self.show_recipients(),
+            Action::AddRecipient => self.add_recipient(),
+            Action::RemoveRecipient(i) => self.remove_recipient(i),
+            Action::StartNewIdentity => self.start_new_identity(ctx),
+            Action::StartRecoveryCode => self.start_recovery_code(ctx),
+            Action::StartRecoverIdentity => self.start_recover_identity(ctx),
             Action::GenKeyfile => self.gen_keyfile(),
             Action::Enter(d) => self.nav(|s| s.enter(&d)),
             Action::GoTo(p) => self.nav(|s| s.go_to(&p)),
@@ -377,7 +428,7 @@ impl App {
             );
             return;
         }
-        let creds = match d.creds.build() {
+        let unlock = match d.unlock.build() {
             Ok(c) => c,
             Err(e) => return self.error("Senha", format!("{e:#}")),
         };
@@ -391,12 +442,12 @@ impl App {
         };
         let req = OpenRequest {
             path,
-            creds,
+            unlock,
             read_only: d.read_only,
             use_backup: d.use_backup,
             protect_hidden: protect,
         };
-        d.creds.clear(ctx);
+        d.unlock.clear(ctx);
         d.hidden_creds.clear(ctx);
         self.dialog = None;
         let id = self.next_id;
@@ -485,16 +536,18 @@ impl App {
         d.new.clear(ctx);
         self.dialog = None;
         self.job = Some(Job::spawn(ctx, "Trocando senha", move |_| {
-            let mut v = Volume::open(
-                &path,
-                &OpenOptionsV {
-                    creds: &cur,
-                    kdf: KdfParams::V1,
-                    read_only: false,
-                    use_backup: false,
-                    protect_hidden: None,
-                },
-            )?;
+            let mut v = cur.with(|unlock| {
+                Ok(Volume::open(
+                    &path,
+                    &OpenOptionsV {
+                        unlock,
+                        kdf: KdfParams::V1,
+                        read_only: false,
+                        use_backup: false,
+                        protect_hidden: None,
+                    },
+                )?)
+            })?;
             v.change_credentials(&new, KdfParams::V1)?;
             let which = if v.header.is_hidden() {
                 "do volume oculto"
@@ -512,27 +565,217 @@ impl App {
             return;
         };
         let path = PathBuf::from(d.path.trim());
-        let creds = match d.creds.build() {
+        let unlock = match d.unlock.build() {
             Ok(c) => c,
             Err(e) => return self.error("Senha", format!("{e:#}")),
         };
-        d.creds.clear(ctx);
+        d.unlock.clear(ctx);
         self.dialog = None;
         self.job = Some(Job::spawn(ctx, "Restaurando cabeçalho", move |_| {
-            let mut v = Volume::open(
-                &path,
-                &OpenOptionsV {
-                    creds: &creds,
-                    kdf: KdfParams::V1,
-                    read_only: false,
-                    use_backup: true,
-                    protect_hidden: None,
-                },
-            )?;
-            v.restore_primary_header(&creds, KdfParams::V1)?;
+            let mut v = unlock.with(|unlock| {
+                Ok(Volume::open(
+                    &path,
+                    &OpenOptionsV {
+                        unlock,
+                        kdf: KdfParams::V1,
+                        read_only: false,
+                        use_backup: true,
+                        protect_hidden: None,
+                    },
+                )?)
+            })?;
+            v.restore_primary_header()?;
             Ok(Outcome::Message(
                 "Cabeçalho principal restaurado a partir da cópia de segurança.".into(),
             ))
+        }));
+    }
+
+    // ------------------------------------------------------------- destinatários
+
+    fn show_recipients(&mut self) {
+        let Some(s) = self.active_mut() else { return };
+        let (session, read_only) = (s.id, s.read_only);
+        let you = match s.opened_by {
+            OpenedBy::Recipient(i) => Some(i),
+            OpenedBy::Password => None,
+        };
+        match s.recipients() {
+            Ok(list) => {
+                self.dialog = Some(Dialog::Recipients(Box::new(RecipientsDialog {
+                    session,
+                    list,
+                    you,
+                    read_only,
+                    key_path: String::new(),
+                    label: String::new(),
+                    preview: None,
+                    preview_for: String::new(),
+                    confirm_remove: None,
+                    notice: None,
+                })))
+            }
+            Err(e) => self.error("Destinatários", format!("{e:#}")),
+        }
+    }
+
+    fn add_recipient(&mut self) {
+        let Some(Dialog::Recipients(d)) = &mut self.dialog else {
+            return;
+        };
+        let session = d.session;
+        let path = PathBuf::from(d.key_path.trim());
+        let label = if d.label.trim().is_empty() {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            d.label.trim().to_string()
+        };
+        let first = d.list.is_empty();
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) else {
+            return;
+        };
+        let res = RecipientKey::load(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|rk| s.add_recipient(&rk, &label))
+            .and_then(|e| Ok((e, s.recipients()?)));
+        match res {
+            Ok((e, list)) => {
+                let Some(Dialog::Recipients(d)) = &mut self.dialog else {
+                    return;
+                };
+                d.list = list;
+                d.key_path.clear();
+                d.label.clear();
+                let mut n = format!(
+                    "\"{}\" adicionado na vaga {}. Confira a impressão digital {} com a pessoa por outro \
+                     canal (pessoalmente, por telefone): é assim que se garante que a chave não foi trocada no caminho.",
+                    e.label, e.index, e.fingerprint
+                );
+                if first {
+                    n.push_str(
+                        "\n\nCom destinatários, quem inspecionar o arquivo consegue reconhecer que ele é um volume \
+                         CryptVault. Um volume oculto, se existir, continua indetectável.",
+                    );
+                }
+                d.notice = Some(n);
+                self.status = Some((format!("Destinatário \"{}\" adicionado.", e.label), false));
+            }
+            Err(e) => {
+                let Some(Dialog::Recipients(d)) = &mut self.dialog else {
+                    return;
+                };
+                d.notice = Some(format!("Erro: {e:#}"));
+            }
+        }
+    }
+
+    fn remove_recipient(&mut self, index: usize) {
+        let Some(Dialog::Recipients(d)) = &mut self.dialog else {
+            return;
+        };
+        let session = d.session;
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) else {
+            return;
+        };
+        let res = s
+            .remove_recipient(index)
+            .and_then(|e| Ok((e, s.recipients()?)));
+        let Some(Dialog::Recipients(d)) = &mut self.dialog else {
+            return;
+        };
+        d.confirm_remove = None;
+        match res {
+            Ok((e, list)) => {
+                d.list = list;
+                d.notice = Some(format!("\"{}\" removido (vaga {}).", e.label, e.index));
+                self.status = Some((format!("Destinatário \"{}\" removido.", e.label), false));
+            }
+            Err(e) => d.notice = Some(format!("Erro: {e:#}")),
+        }
+    }
+
+    // --------------------------------------------------------------- identidades
+
+    fn start_new_identity(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::NewIdentity(d)) = &mut self.dialog else {
+            return;
+        };
+        let path = PathBuf::from(d.path.trim());
+        let label = d.label.trim().to_string();
+        let pass = match d.pass.build() {
+            Ok(c) => c,
+            Err(e) => return self.error("Frase-senha", format!("{e:#}")),
+        };
+        d.pass.clear(ctx);
+        self.dialog = None;
+        self.job = Some(Job::spawn(ctx, "Criando identidade", move |_| {
+            let id = Identity::generate(&label)?;
+            let pub_path = path.with_extension("cvpub");
+            check_free(&[&path, &pub_path])?;
+            id.save(&path, &pass, KdfParams::V1)?;
+            let fp = write_public_key(&id, &pub_path)?;
+            Ok(Outcome::Message(format!(
+                "Identidade (secreta):\n{}\n\nChave pública (compartilhe à vontade):\n{}\n\nImpressão digital: {fp}\n\n\
+                 Dica: em Ferramentas → Código de recuperação, gere um código para imprimir e guardar.",
+                path.display(),
+                pub_path.display()
+            )))
+        }));
+    }
+
+    fn start_recovery_code(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::RecoveryCode(d)) = &mut self.dialog else {
+            return;
+        };
+        let path = PathBuf::from(d.path.trim());
+        let pass = match d.pass.build() {
+            Ok(c) => c,
+            Err(e) => return self.error("Frase-senha", format!("{e:#}")),
+        };
+        d.pass.clear(ctx);
+        self.dialog = None;
+        self.job = Some(Job::spawn(ctx, "Abrindo identidade", move |_| {
+            let id = Identity::load(&path, &pass, KdfParams::V1)?;
+            Ok(Outcome::Message(format!(
+                "Código de recuperação de {}:\n\n{}\n\nQuem tiver este código tem a identidade: guarde-o como \
+                 guardaria a senha (impresso, num lugar seguro). Para usá-lo: Ferramentas → Recuperar identidade.",
+                path.display(),
+                *id.recovery_code()
+            )))
+        }));
+    }
+
+    fn start_recover_identity(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::RecoverIdentity(d)) = &mut self.dialog else {
+            return;
+        };
+        let id = match Identity::from_recovery_code(&d.code, d.label.trim()) {
+            Ok(id) => id,
+            Err(e) => return self.error("Código de recuperação", format!("{e:#}")),
+        };
+        let path = PathBuf::from(d.path.trim());
+        let pass = match d.pass.build() {
+            Ok(c) => c,
+            Err(e) => return self.error("Frase-senha", format!("{e:#}")),
+        };
+        d.code.zeroize();
+        d.pass.clear(ctx);
+        self.dialog = None;
+        self.job = Some(Job::spawn(ctx, "Recriando identidade", move |_| {
+            let pub_path = path.with_extension("cvpub");
+            check_free(&[&path])?;
+            id.save(&path, &pass, KdfParams::V1)?;
+            let fp = if pub_path.exists() {
+                id.public_key().fingerprint().to_string()
+            } else {
+                write_public_key(&id, &pub_path)?
+            };
+            Ok(Outcome::Message(format!(
+                "Identidade recriada em\n{}\n\nImpressão digital: {fp}",
+                path.display()
+            )))
         }));
     }
 
@@ -572,7 +815,7 @@ impl App {
                     self.dialog = Some(new_create_dialog());
                 }
                 if ui.button("Abrir volume…").clicked() {
-                    self.dialog = Some(Dialog::Open(OpenDialog::new(String::new())));
+                    self.dialog = Some(Dialog::Open(Box::new(OpenDialog::new(String::new()))));
                 }
                 ui.separator();
                 if ui
@@ -588,17 +831,49 @@ impl App {
                     .map(|s| s.path.display().to_string())
                     .unwrap_or_default();
                 if ui.button("Trocar senha/keyfiles…").clicked() {
-                    self.dialog = Some(Dialog::Passwd(PasswdDialog {
+                    self.dialog = Some(Dialog::Passwd(Box::new(PasswdDialog {
                         path: cur.clone(),
-                        current: CredsInput::new("passwd-cur"),
+                        current: UnlockInput::new("passwd-cur"),
                         new: CredsInput::new("passwd-new"),
-                    }));
+                    })));
                 }
                 if ui.button("Restaurar cabeçalho…").clicked() {
-                    self.dialog = Some(Dialog::Restore(RestoreDialog {
+                    self.dialog = Some(Dialog::Restore(Box::new(RestoreDialog {
                         path: cur,
-                        creds: CredsInput::new("restore"),
-                    }));
+                        unlock: UnlockInput::new("restore"),
+                    })));
+                }
+                let can_rcp = self.active().is_some_and(Session::can_have_recipients);
+                if ui
+                    .add_enabled(can_rcp, egui::Button::new("Destinatários do volume…"))
+                    .on_disabled_hover_text(
+                        "Abra um volume externo (não oculto) para gerenciar os destinatários.",
+                    )
+                    .clicked()
+                {
+                    acts.push(Action::ShowRecipients);
+                }
+                ui.separator();
+                if ui.button("Criar identidade…").clicked() {
+                    self.dialog = Some(Dialog::NewIdentity(Box::new(NewIdentityDialog {
+                        path: String::new(),
+                        label: String::new(),
+                        pass: CredsInput::passphrase("newid"),
+                    })));
+                }
+                if ui.button("Código de recuperação de identidade…").clicked() {
+                    self.dialog = Some(Dialog::RecoveryCode(Box::new(RecoveryCodeDialog {
+                        path: String::new(),
+                        pass: CredsInput::passphrase("reccode"),
+                    })));
+                }
+                if ui.button("Recuperar identidade…").clicked() {
+                    self.dialog = Some(Dialog::RecoverIdentity(Box::new(RecoverIdentityDialog {
+                        code: Zeroizing::new(String::new()),
+                        path: String::new(),
+                        label: String::new(),
+                        pass: CredsInput::passphrase("recover"),
+                    })));
                 }
                 ui.separator();
                 if ui.button("Gerar keyfile…").clicked() {
@@ -657,7 +932,7 @@ impl App {
                 )
                 .clicked()
             {
-                self.dialog = Some(Dialog::Open(OpenDialog::new(String::new())));
+                self.dialog = Some(Dialog::Open(Box::new(OpenDialog::new(String::new()))));
             }
         });
     }
@@ -673,7 +948,7 @@ impl App {
                 self.dialog = Some(new_create_dialog());
             }
             if ui.add_sized([220.0, 34.0], egui::Button::new("📂  Abrir volume…")).clicked() {
-                self.dialog = Some(Dialog::Open(OpenDialog::new(String::new())));
+                self.dialog = Some(Dialog::Open(Box::new(OpenDialog::new(String::new()))));
             }
             ui.add_space(12.0);
             ui.weak("Dica: arraste um arquivo de volume para esta janela para abri-lo.");
@@ -690,13 +965,17 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading(s.name());
             if s.hidden {
-                badge(ui, "OCULTO", Color32::from_rgb(140, 90, 200));
+                let _ = badge(ui, "OCULTO", Color32::from_rgb(140, 90, 200));
             }
             if ro {
-                badge(ui, "SOMENTE LEITURA", Color32::from_rgb(120, 120, 120));
+                let _ = badge(ui, "SOMENTE LEITURA", Color32::from_rgb(120, 120, 120));
             }
             if s.protected {
-                badge(ui, "OCULTO PROTEGIDO", Color32::from_rgb(40, 140, 90));
+                let _ = badge(ui, "OCULTO PROTEGIDO", Color32::from_rgb(40, 140, 90));
+            }
+            if let OpenedBy::Recipient(i) = s.opened_by {
+                badge(ui, "IDENTIDADE", Color32::from_rgb(40, 110, 170))
+                    .on_hover_text(format!("Aberto por identidade (vaga {i})"));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -705,6 +984,16 @@ impl App {
                     .clicked()
                 {
                     acts.push(Action::AskClose(s.id));
+                }
+                if s.can_have_recipients()
+                    && ui
+                        .button("👥  Destinatários")
+                        .on_hover_text(
+                            "Pessoas (identidades) que podem abrir este volume sem a senha",
+                        )
+                        .clicked()
+                {
+                    acts.push(Action::ShowRecipients);
                 }
             });
         });
@@ -882,7 +1171,7 @@ impl App {
                 window(ctx, "Abrir volume", &mut close, |ui, close| {
                     path_row(ui, &mut d.path, false);
                     ui.add_space(6.0);
-                    d.creds.ui(ui, false);
+                    d.unlock.ui(ui);
                     ui.add_space(6.0);
                     ui.collapsing("Opções", |ui| {
                         ui.checkbox(&mut d.read_only, "Abrir somente leitura");
@@ -897,7 +1186,7 @@ impl App {
                         }
                     });
                     ui.add_space(8.0);
-                    let ok = !d.path.trim().is_empty() && d.creds.problem(false).is_none();
+                    let ok = !d.path.trim().is_empty() && d.unlock.problem().is_none();
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                     buttons(ui, close, |ui| {
                         if ui.add_enabled(ok, egui::Button::new("Abrir")).clicked() || (ok && enter)
@@ -973,13 +1262,18 @@ impl App {
                 window(ctx, "Trocar senha/keyfiles", &mut close, |ui, close| {
                     path_row(ui, &mut d.path, false);
                     ui.strong("Credenciais atuais");
-                    d.current.ui(ui, false);
+                    d.current.ui(ui);
+                    if d.current.by_identity {
+                        ui.weak(
+                            "Esqueceu a senha? Uma identidade destinatária pode definir uma nova.",
+                        );
+                    }
                     ui.add_space(6.0);
                     ui.strong("Novas credenciais");
                     d.new.ui(ui, true);
                     ui.weak("Se o volume tiver um oculto, as credenciais atuais decidem qual dos dois é alterado.");
                     let ok = !d.path.trim().is_empty()
-                        && d.current.problem(false).is_none()
+                        && d.current.problem().is_none()
                         && d.new.problem(true).is_none();
                     buttons(ui, close, |ui| {
                         if ui.add_enabled(ok, egui::Button::new("Trocar")).clicked() {
@@ -992,11 +1286,198 @@ impl App {
                 window(ctx, "Restaurar cabeçalho", &mut close, |ui, close| {
                     ui.label("Regrava o cabeçalho principal a partir da cópia de segurança no fim do arquivo.");
                     path_row(ui, &mut d.path, false);
-                    d.creds.ui(ui, false);
-                    let ok = !d.path.trim().is_empty() && d.creds.problem(false).is_none();
+                    d.unlock.ui(ui);
+                    let ok = !d.path.trim().is_empty() && d.unlock.problem().is_none();
                     buttons(ui, close, |ui| {
                         if ui.add_enabled(ok, egui::Button::new("Restaurar")).clicked() {
                             acts.push(Action::StartRestore);
+                        }
+                    });
+                });
+            }
+            Dialog::Recipients(d) => {
+                window(ctx, "Destinatários do volume", &mut close, |ui, close| {
+                    ui.set_max_width(560.0);
+                    ui.label("Identidades que abrem este volume sem a senha. A chave delas é pós-quântica (X-Wing).");
+                    ui.add_space(6.0);
+                    if d.list.is_empty() {
+                        ui.weak("Nenhum destinatário.");
+                    }
+                    egui::Grid::new("rcp-grid")
+                        .num_columns(4)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            for e in &d.list {
+                                ui.label(e.index.to_string());
+                                ui.label(RichText::new(&e.label).strong());
+                                ui.monospace(e.fingerprint.to_string());
+                                ui.horizontal(|ui| {
+                                    if d.you == Some(e.index) {
+                                        ui.weak("(você)");
+                                    }
+                                    if !d.read_only && ui.small_button("Remover").clicked() {
+                                        d.confirm_remove = Some(e.index);
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(i) = d.confirm_remove {
+                        ui.add_space(6.0);
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "Remover impede novas aberturas com essa identidade, mas não desfaz o acesso que já houve: \
+                             quem abriu o volume antes pode ter guardado cópias dos arquivos ou das chaves.",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button(format!("Remover a vaga {i}")).clicked() {
+                                acts.push(Action::RemoveRecipient(i));
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                d.confirm_remove = None;
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if d.read_only {
+                        ui.weak("Volume aberto somente leitura: não é possível alterar os destinatários.");
+                    } else if d.list.len() >= NUM_SLOTS {
+                        ui.weak(format!("Todas as {NUM_SLOTS} vagas estão ocupadas."));
+                    } else {
+                        ui.strong("Adicionar destinatário");
+                        file_row(
+                            ui,
+                            "Chave pública:",
+                            &mut d.key_path,
+                            "arquivo .cvpub",
+                            None,
+                            ("Chave pública CryptVault", "cvpub"),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Nome:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut d.label)
+                                    .desired_width(200.0)
+                                    .hint_text("padrão: nome do arquivo"),
+                            );
+                        });
+                        if d.preview_for != d.key_path {
+                            d.preview_for = d.key_path.clone();
+                            d.preview = (!d.key_path.trim().is_empty()).then(|| {
+                                RecipientKey::load(std::path::Path::new(d.key_path.trim()))
+                                    .map(|k| k.fingerprint().to_string())
+                                    .map_err(|e| e.to_string())
+                            });
+                        }
+                        match &d.preview {
+                            Some(Ok(fp)) => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Impressão digital:");
+                                    ui.monospace(fp);
+                                });
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(ui.visuals().error_fg_color, e);
+                            }
+                            None => {}
+                        }
+                        let ok = matches!(d.preview, Some(Ok(_)));
+                        if ui.add_enabled(ok, egui::Button::new("Adicionar")).clicked() {
+                            acts.push(Action::AddRecipient);
+                        }
+                    }
+                    if let Some(n) = &d.notice {
+                        ui.add_space(6.0);
+                        ui.label(n);
+                    }
+                    ui.add_space(6.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if ui.button("Fechar").clicked() {
+                            *close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::NewIdentity(d) => {
+                window(ctx, "Criar identidade", &mut close, |ui, close| {
+                    ui.set_max_width(480.0);
+                    ui.label("Uma identidade é um par de chaves pós-quântico. Compartilhe a chave pública (.cvpub) \
+                              com quem quiser lhe dar acesso a um volume; o arquivo .cvid é secreto.");
+                    ui.add_space(6.0);
+                    file_row(
+                        ui,
+                        "Salvar em:",
+                        &mut d.path,
+                        "arquivo .cvid",
+                        Some("identidade.cvid"),
+                        ("Identidade CryptVault", "cvid"),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Seu nome:");
+                        ui.add(egui::TextEdit::singleline(&mut d.label).desired_width(220.0));
+                    });
+                    d.pass.ui(ui, true);
+                    let ok = !d.path.trim().is_empty() && d.pass.problem(true).is_none();
+                    buttons(ui, close, |ui| {
+                        if ui.add_enabled(ok, egui::Button::new("Criar")).clicked() {
+                            acts.push(Action::StartNewIdentity);
+                        }
+                    });
+                });
+            }
+            Dialog::RecoveryCode(d) => {
+                window(ctx, "Código de recuperação", &mut close, |ui, close| {
+                    ui.set_max_width(460.0);
+                    ui.label("Mostra um código que recria a identidade se o arquivo .cvid se perder ou a frase-senha for esquecida.");
+                    ui.add_space(6.0);
+                    file_row(
+                        ui,
+                        "Identidade:",
+                        &mut d.path,
+                        "arquivo .cvid",
+                        None,
+                        ("Identidade CryptVault", "cvid"),
+                    );
+                    d.pass.ui(ui, false);
+                    let ok = !d.path.trim().is_empty() && d.pass.problem(false).is_none();
+                    buttons(ui, close, |ui| {
+                        if ui.add_enabled(ok, egui::Button::new("Mostrar")).clicked() {
+                            acts.push(Action::StartRecoveryCode);
+                        }
+                    });
+                });
+            }
+            Dialog::RecoverIdentity(d) => {
+                window(ctx, "Recuperar identidade", &mut close, |ui, close| {
+                    ui.set_max_width(480.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Código:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *d.code)
+                                .desired_width(380.0)
+                                .hint_text("XXXXX-XXXXX-…"),
+                        );
+                    });
+                    file_row(
+                        ui,
+                        "Salvar em:",
+                        &mut d.path,
+                        "arquivo .cvid",
+                        Some("identidade.cvid"),
+                        ("Identidade CryptVault", "cvid"),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Seu nome:");
+                        ui.add(egui::TextEdit::singleline(&mut d.label).desired_width(220.0));
+                    });
+                    ui.label("Nova frase-senha para o arquivo:");
+                    d.pass.ui(ui, true);
+                    let ok = !d.code.trim().is_empty()
+                        && !d.path.trim().is_empty()
+                        && d.pass.problem(true).is_none();
+                    buttons(ui, close, |ui| {
+                        if ui.add_enabled(ok, egui::Button::new("Recuperar")).clicked() {
+                            acts.push(Action::StartRecoverIdentity);
                         }
                     });
                 });
@@ -1091,6 +1572,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.label("Dados: AES / Twofish / Serpent em XTS, em cascata.");
                     ui.label("Cabeçalho: XChaCha20-Poly1305; chave: Argon2id (senha + keyfiles).");
+                    ui.label("Destinatários: X-Wing (ML-KEM-768 + X25519), pós-quântico híbrido.");
                     ui.add_space(4.0);
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
@@ -1124,9 +1606,9 @@ impl App {
             ),
             // Sem volume aberto: um arquivo solto é aberto como volume.
             None => {
-                self.dialog = Some(Dialog::Open(OpenDialog::new(
+                self.dialog = Some(Dialog::Open(Box::new(OpenDialog::new(
                     dropped[0].display().to_string(),
-                )));
+                ))));
             }
         }
     }
@@ -1275,14 +1757,31 @@ fn size_row(ui: &mut egui::Ui, id: &str, value: &mut String, unit: &mut usize) {
     });
 }
 
-fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     ui.label(
         RichText::new(format!(" {text} "))
             .small()
             .strong()
             .color(Color32::WHITE)
             .background_color(color),
-    );
+    )
+}
+
+/// Falha se algum dos arquivos já existir (identidades nunca são sobrescritas).
+fn check_free(paths: &[&std::path::Path]) -> anyhow::Result<()> {
+    for p in paths {
+        if p.exists() {
+            anyhow::bail!("{} já existe. Escolha outro nome.", p.display());
+        }
+    }
+    Ok(())
+}
+
+/// Grava a chave pública (.cvpub) e devolve a impressão digital.
+fn write_public_key(id: &Identity, path: &std::path::Path) -> anyhow::Result<String> {
+    let pk = id.public_key();
+    std::fs::write(path, format!("{}\n", pk.to_text()))?;
+    Ok(pk.fingerprint().to_string())
 }
 
 fn valid_name(n: &str) -> bool {
