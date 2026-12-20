@@ -169,7 +169,7 @@ fn write_header_pair(
 }
 
 fn format_fat(file: &mut File, header: &Header, label: &str) -> Result<()> {
-    let mut dev = VolumeDevice::new(file.try_clone()?, header, false);
+    let mut dev = VolumeDevice::wrap(DevInner::new(file.try_clone()?, header, false));
     let mut lbl = [b' '; 11];
     for (d, s) in lbl
         .iter_mut()
@@ -300,9 +300,9 @@ impl Volume {
 
     /// Dispositivo de blocos com o conteúdo descriptografado.
     pub fn device(&self) -> Result<VolumeDevice> {
-        let mut d = VolumeDevice::new(self.file.try_clone()?, &self.header, self.read_only);
+        let mut d = DevInner::new(self.file.try_clone()?, &self.header, self.read_only);
         d.protected = self.protected.clone();
-        Ok(d)
+        Ok(VolumeDevice::wrap(d))
     }
 
     /// Troca senha/keyfiles. As chaves mestras (e portanto os dados) não mudam:
@@ -379,7 +379,7 @@ fn validate_layout(h: &Header, file_size: u64) -> Result<()> {
 /// alocação, diretórios), e sem cache cada uma custaria um ciclo completo de
 /// ler + descriptografar + criptografar + gravar. Os dados pendentes vão para o
 /// disco em `flush()` (chamado pelo fatfs ao desmontar) e no `Drop`.
-pub struct VolumeDevice {
+struct DevInner {
     file: File,
     cascade: Cascade,
     data_offset: u64,
@@ -400,7 +400,7 @@ struct CachedSector {
 /// Máximo de setores no cache (8 MiB com setores de 4 KiB).
 const CACHE_SECTORS: usize = 2048;
 
-impl VolumeDevice {
+impl DevInner {
     fn new(file: File, h: &Header, read_only: bool) -> Self {
         Self {
             file,
@@ -510,13 +510,13 @@ impl VolumeDevice {
     }
 }
 
-impl Drop for VolumeDevice {
+impl Drop for DevInner {
     fn drop(&mut self) {
         let _ = self.flush_cache();
     }
 }
 
-impl Read for VolumeDevice {
+impl Read for DevInner {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.data_size || out.is_empty() {
             return Ok(0);
@@ -550,7 +550,7 @@ impl Read for VolumeDevice {
     }
 }
 
-impl Write for VolumeDevice {
+impl Write for DevInner {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.read_only {
             return Err(io::Error::new(
@@ -624,7 +624,7 @@ impl Write for VolumeDevice {
     }
 }
 
-impl Seek for VolumeDevice {
+impl Seek for DevInner {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let new = match pos {
             SeekFrom::Start(p) => Some(p),
@@ -641,5 +641,63 @@ impl Seek for VolumeDevice {
                 "posição inválida",
             )),
         }
+    }
+}
+
+/// Dispositivo de blocos (Read + Write + Seek) sobre a área de dados descriptografada.
+///
+/// Clonar o dispositivo dá outro handle para o MESMO estado (cache, posição), o que
+/// permite forçar a gravação do cache (`flush`) enquanto o sistema de arquivos FAT
+/// é dono do dispositivo. Usado pela GUI, que mantém volumes abertos por muito tempo.
+#[derive(Clone)]
+pub struct VolumeDevice {
+    inner: std::sync::Arc<std::sync::Mutex<DevInner>>,
+}
+
+impl VolumeDevice {
+    fn wrap(d: DevInner) -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(d)),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DevInner> {
+        // Um pânico com o lock seguro não deixa o cache em estado inválido
+        // (cada setor é atualizado por inteiro), então seguimos com o conteúdo.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn size(&self) -> u64 {
+        self.lock().size()
+    }
+
+    pub fn protection_tripped(&self) -> bool {
+        self.lock().protection_tripped()
+    }
+
+    /// Grava o cache e força a escrita no disco físico (fsync).
+    pub fn sync(&self) -> io::Result<()> {
+        self.lock().sync()
+    }
+}
+
+impl Read for VolumeDevice {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.lock().read(out)
+    }
+}
+
+impl Write for VolumeDevice {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.lock().write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.lock().flush()
+    }
+}
+
+impl Seek for VolumeDevice {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.lock().seek(pos)
     }
 }

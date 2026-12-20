@@ -19,10 +19,44 @@ Volumes criptografados no estilo TrueCrypt, em Rust, para macOS, Windows e Linux
 | Proteção do volume oculto | ✅ `--protect-hidden` |
 | Keyfiles | ✅ conteúdo inteiro do arquivo (SHA-512), ordem indiferente |
 | Cópia de segurança do cabeçalho | ✅ `--backup-header` e `restore-header` |
+| Interface gráfica | ✅ macOS, Windows e Linux (egui) |
 | Montar como unidade de disco | ⏳ próxima etapa (macFUSE, WinFsp e FUSE) |
 | Partição/disco inteiro e disco do sistema | ❌ fora do escopo |
 
-## Uso
+## Pré-requisitos
+
+- Rust (a versão está fixada em `rust-toolchain.toml`; o `rustup` instala sozinho).
+  No macOS: `brew install rustup && rustup default stable`.
+- Linux, apenas para a interface gráfica: as bibliotecas de janela do sistema
+  (X11 ou Wayland e `libxkbcommon`). Os seletores de arquivo usam o XDG Desktop Portal.
+
+## Interface gráfica
+
+```sh
+cargo run --release -p cryptvault-gui
+```
+
+Ou compile uma vez e execute o binário gerado:
+
+```sh
+cargo build --release -p cryptvault-gui
+./target/release/cryptvault-gui          # Windows: target\release\cryptvault-gui.exe
+```
+
+Na janela:
+
+1. **Criar volume…**: escolha o arquivo, o tamanho, a cifra, a senha e os keyfiles,
+   e opcionalmente um volume oculto.
+2. **Abrir volume…**: informe a senha (e os keyfiles). Também dá para arrastar o
+   arquivo do volume para a janela. Em *Opções* ficam: somente leitura, cabeçalho de
+   backup e proteção do volume oculto.
+3. Com o volume aberto, adicione arquivos e pastas (botões ou arrastando para a janela),
+   extraia, renomeie, crie pastas e exclua.
+4. **Fechar volume** grava tudo, desmonta e apaga as chaves da memória.
+
+O menu *Ferramentas* tem: trocar senha/keyfiles, restaurar cabeçalho e gerar keyfile.
+
+## Linha de comando
 
 ```sh
 cargo build --release
@@ -70,6 +104,16 @@ Os parâmetros do Argon2 são fixos no formato, pois gravá-los revelaria que o 
 - **Memória.** As chaves são zeradas ao fim do uso (`zeroize`), mas o sistema operacional
   pode jogar memória para o swap. Ative swap criptografado (é o padrão no macOS).
 - O FAT limita cada arquivo a 4 GiB.
+- Na interface gráfica, o egui pode guardar cópias internas do texto digitado. Os campos
+  de senha são apagados após o uso, mas não dá para garantir que nenhuma cópia fique na memória.
+
+## Estrutura
+
+```
+src/        biblioteca (crypto, kdf, header, volume, fsops) + CLI (main.rs)
+gui/        interface gráfica (cryptvault-gui)
+tests/      testes de ponta a ponta da biblioteca
+```
 
 ## Testes
 
