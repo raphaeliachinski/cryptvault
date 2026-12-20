@@ -1,6 +1,6 @@
 [package]
 name = "cryptvault-gui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Volumes criptografados no estilo TrueCrypt"
 authors = ["raphaeliachinski"]

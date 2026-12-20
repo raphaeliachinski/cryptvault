@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "cryptvault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "cryptvault-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cryptvault",
