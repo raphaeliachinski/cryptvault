@@ -1,0 +1,83 @@
+# CryptVault
+
+Volumes criptografados no estilo TrueCrypt, em Rust, para macOS, Windows e Linux.
+
+> **Estado: v0.1, sem auditoria independente.** Os primitivos criptográficos vêm de
+> bibliotecas consolidadas (RustCrypto), mas a combinação deles e o formato do volume
+> são novos. Não guarde aqui a única cópia de dados importantes até o projeto
+> amadurecer. Para isso, hoje, use o VeraCrypt.
+
+## Funcionalidades
+
+| TrueCrypt | CryptVault |
+|---|---|
+| Volume em arquivo | ✅ sistema de arquivos FAT dentro do volume |
+| AES, Twofish, Serpent e cascatas, em XTS | ✅ qualquer combinação de 1 a 3 cifras (padrão: AES-Twofish-Serpent) |
+| PBKDF2 (RIPEMD-160/SHA-512/Whirlpool) | **Argon2id** com 512 MiB e 4 passagens (resistente a GPU/ASIC) |
+| Cabeçalho verificado por "TRUE" + CRC32 | Cabeçalho autenticado (**XChaCha20-Poly1305**) |
+| Volume oculto (negação plausível) | ✅ |
+| Proteção do volume oculto | ✅ `--protect-hidden` |
+| Keyfiles | ✅ conteúdo inteiro do arquivo (SHA-512), ordem indiferente |
+| Cópia de segurança do cabeçalho | ✅ `--backup-header` e `restore-header` |
+| Montar como unidade de disco | ⏳ próxima etapa (macFUSE, WinFsp e FUSE) |
+| Partição/disco inteiro e disco do sistema | ❌ fora do escopo |
+
+## Uso
+
+```sh
+cargo build --release
+B=target/release/cryptvault
+
+$B keyfile-gen minha.chave                       # opcional
+$B create cofre.cvl -s 1G -k minha.chave         # pede a senha duas vezes
+$B create cofre.cvl -s 1G --hidden-size 300M     # externo + oculto
+
+$B put cofre.cvl ~/Documentos/contratos --to /trabalho
+$B ls cofre.cvl /trabalho
+$B get cofre.cvl /trabalho/contratos ~/Desktop
+$B rm cofre.cvl /trabalho/velho.txt
+$B info cofre.cvl
+$B passwd cofre.cvl                              # troca a senha sem recriptografar os dados
+
+# Gravar no volume EXTERNO quando existe um oculto:
+$B put cofre.cvl isca.pdf --protect-hidden       # pede também a senha do oculto
+```
+
+A senha do volume externo abre o externo e a senha do oculto abre o oculto. Sem a senha,
+não há como provar que o volume oculto existe.
+
+## Formato do arquivo
+
+```
+0          cabeçalho do volume externo        (64 KiB, só 512 bytes usados)
+64 KiB     cabeçalho do volume oculto         (ou ruído aleatório)
+128 KiB    dados do externo …  [dados do oculto no fim desta área]
+fim-128K   cópia do cabeçalho externo
+fim-64K    cópia do cabeçalho oculto          (ou ruído)
+```
+
+O arquivo inteiro é preenchido com ruído na criação. Cada cabeçalho é
+`sal(32) | nonce(24) | campos cifrados(400) | tag(16) | ruído`, sem nenhum campo legível.
+Os parâmetros do Argon2 são fixos no formato, pois gravá-los revelaria que o arquivo é um volume.
+
+## Limitações conhecidas
+
+- **XTS não autentica os dados.** Quem tem acesso de escrita ao arquivo pode corromper
+  blocos sem ser detectado. Isso também vale para o TrueCrypt e o VeraCrypt.
+- **Negação plausível é frágil na prática.** Cópias antigas do arquivo, snapshots
+  (Time Machine, APFS), backups na nuvem e o histórico do sistema podem revelar
+  mudanças na área do volume oculto.
+- **Memória.** As chaves são zeradas ao fim do uso (`zeroize`), mas o sistema operacional
+  pode jogar memória para o swap. Ative swap criptografado (é o padrão no macOS).
+- O FAT limita cada arquivo a 4 GiB.
+
+## Testes
+
+```sh
+cargo test --release
+```
+
+Os testes cobrem: o vetor IEEE 1619 do XTS-AES-256, ida e volta em todas as cascatas,
+E/S aleatória desalinhada comparada a um modelo (com reabertura do volume),
+volume oculto com proteção, keyfiles, troca de senha, restauração de cabeçalho
+e o teste estatístico de que os cabeçalhos parecem ruído.

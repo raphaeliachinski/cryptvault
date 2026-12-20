@@ -1,0 +1,34 @@
+[package]
+name = "cryptvault"
+version = "0.1.0"
+edition = "2024"
+description = "Volumes criptografados no estilo TrueCrypt: cascata AES-Twofish-Serpent, volumes ocultos e keyfiles"
+
+[dependencies]
+# Cifras de bloco (com zeroize: as chaves expandidas são apagadas no drop)
+aes = { version = "0.9.4", features = ["zeroize"] }
+twofish = { version = "0.8.0", features = ["zeroize"] }
+serpent = { version = "0.6.0", features = ["zeroize"] }
+xts-mode = "0.6.0"
+chacha20 = "0.10"
+# Criptografia do cabeçalho e derivação de chave
+chacha20poly1305 = "0.11.0"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+sha2 = "0.11.3"
+getrandom = "0.4"
+zeroize = { version = "1.9.2", features = ["derive"] }
+# Sistema de arquivos dentro do volume
+fatfs = "0.3.6"
+# CLI
+clap = { version = "4.6.10", features = ["derive"] }
+rpassword = "7.5.5"
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
